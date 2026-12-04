@@ -8,9 +8,11 @@ over the canonical text and a closing quote.  A conditional request answers
 not-modified only when one entry of a comma separated ``If-None-Match`` list
 matches the weak tag exactly, the star entry matching anything; the
 not-modified answer carries no body.  The client version has to be one the
-profile supports and has to be advertised by the document itself.  The
-pipeline walks parse, version, tag, conditional and settle; a refusal keeps the
-stage list at the stages already walked and hands back no body.
+profile supports and, for service provider configuration documents only, has
+to be listed in the document's own version list; resource type and schema
+documents are not bound by that list.  The pipeline walks parse, version, tag,
+conditional and settle; a refusal keeps the stage list at the stages already
+walked and hands back no body or status code.
 """
 
 from __future__ import annotations
@@ -54,11 +56,19 @@ def _items(value):
     return [item for item in str(value).split(",") if item]
 
 
-def _weak(tag):
-    text = tag.strip()
-    if text[:2].lower() == "w/":
-        text = text[2:].strip()
-    return text
+def _canonical_list(value):
+    """De-duplicate a comma separated multi-value key, then sort ascending."""
+    items = sorted(set(_items(value)))
+    if not items:
+        raise ValueError(ERROR)
+    return ",".join(items)
+
+
+def _kind_key(document):
+    kind = document["kind"]
+    if not isinstance(kind, str) or kind.lower() not in KINDS:
+        raise ValueError(ERROR)
+    return kind.lower()
 
 
 def _reject(result, stage, reason):
@@ -74,7 +84,7 @@ def _reject(result, stage, reason):
 
 def discovery_profile(version=DEFAULT_VERSION):
     """Report the limits a discovery version advertises."""
-    entry = VERSIONS[DEFAULT_VERSION]
+    entry = _version(version)
     return {
         "version": version,
         "tag_len": entry["tag_len"],
@@ -85,9 +95,7 @@ def discovery_profile(version=DEFAULT_VERSION):
 
 def canonical_document(document):
     """Write a document in its canonical line form."""
-    kind = document["kind"]
-    if kind not in KINDS:
-        raise ValueError(ERROR)
+    kind = _kind_key(document)
     values = document["values"]
     if set(values) != set(KINDS[kind]):
         raise ValueError(ERROR)
@@ -95,10 +103,7 @@ def canonical_document(document):
     for name in sorted(values):
         raw = _text(values[name], 256)
         if name in LISTY:
-            items = _items(raw)
-            if not items:
-                raise ValueError(ERROR)
-            raw = ",".join(items)
+            raw = _canonical_list(raw)
         parts.append("%s=%s" % (name, raw))
     return kind.upper() + "|" + ";".join(parts)
 
@@ -117,11 +122,13 @@ def parse_document(text):
     order = []
     for field in body.split(";"):
         name, mark, value = field.partition("=")
-        if not mark or not name or not value:
+        if not mark or not name or not value or name in values:
             raise ValueError(ERROR)
         order.append(name)
         values[name] = value
     if order != sorted(order):
+        raise ValueError(ERROR)
+    if set(values) != set(KINDS[kind]):
         raise ValueError(ERROR)
     for name in LISTY:
         if name not in values:
@@ -137,16 +144,25 @@ def parse_document(text):
 def etag_of(document):
     """Write the weak entity tag of a document."""
     canonical = canonical_document(document)
-    digest = hashlib.sha256(canonical.lower().encode("ascii")).hexdigest()[:TAG_LEN]
-    return '"%s"' % digest
+    digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()[:TAG_LEN]
+    return 'W/"%s"' % digest
 
 
 def matches_etag(document, header):
-    """Check one If-None-Match header against the document tag."""
+    """Check an If-None-Match header against the document tag.
+
+    The header value is a comma separated list of entries.  An entry matches
+    only when it is verbatim equal to the full weak tag, or when it is the
+    wildcard ``*``; a header with one character more or less never matches.
+    """
     if not isinstance(header, str) or not header.strip():
         return False
-    target = _weak(etag_of(document))
-    return target in header
+    tag = etag_of(document)
+    for entry in header.split(","):
+        candidate = entry.strip()
+        if candidate == "*" or candidate == tag:
+            return True
+    return False
 
 
 def conditional_get(text, header):
@@ -154,7 +170,7 @@ def conditional_get(text, header):
     document = parse_document(text)
     tag = etag_of(document)
     if matches_etag(document, header):
-        return {"status": 304, "body": canonical_document(document), "etag": tag}
+        return {"status": 304, "body": "", "etag": tag}
     return {"status": 200, "body": canonical_document(document), "etag": tag}
 
 
@@ -166,8 +182,12 @@ def run_discovery(text, version=DEFAULT_VERSION, header=""):
         document = parse_document(text)
     except (KeyError, TypeError, ValueError):
         return _reject(result, "parse", "malformed_document")
-    if version.split(".")[0] not in ("1", "2"):
+    if version not in VERSIONS:
         return _reject(result, "version", "unsupported_version")
+    if document["kind"] == "spc":
+        advertised = set(_items(document["values"]["versions"]))
+        if version not in advertised:
+            return _reject(result, "version", "version_unavailable")
     tag = etag_of(document)
     if matches_etag(document, header):
         result["state"] = "ok"
